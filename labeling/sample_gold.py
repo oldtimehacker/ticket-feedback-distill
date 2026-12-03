@@ -17,7 +17,8 @@ OUT_DIR = ROOT / "labeling"
 SEED = 42
 LABELS = ["api", "billing", "cancellation", "complaint", "technical", "upgrade"]
 TOTAL = 100
-N_TEST = 80  # first 80 after shuffling are test, the last 20 dev
+DEV_FRACTION = 0.2
+N_DEV = 20  # dev total is forced to exactly this
 
 LABEL_COLUMNS = [
     "is_product_feedback",
@@ -37,6 +38,24 @@ def quotas(rng: np.random.Generator) -> dict[str, int]:
     return {label: base + (label in bumped) for label in LABELS}
 
 
+def dev_quotas(per_label: dict[str, int]) -> dict[str, int]:
+    """round(0.2 * n) dev tickets per label, then adjust so the dev total is exactly N_DEV.
+
+    Adjustments go one ticket at a time to the labels whose ideal share (0.2 * n) was rounded
+    furthest away; ties are broken by a separately seeded shuffle of the labels.
+    """
+    ideal = {label: DEV_FRACTION * n for label, n in per_label.items()}
+    dev = {label: round(x) for label, x in ideal.items()}
+    tiebreak = list(np.random.default_rng(SEED).permutation(LABELS))
+    diff = N_DEV - sum(dev.values())
+    step = 1 if diff > 0 else -1
+    # Labels that lost the most to rounding gain first (or, if removing, gained the most).
+    order = sorted(tiebreak, key=lambda label: step * (dev[label] - ideal[label]))
+    for label in order[: abs(diff)]:
+        dev[label] += step
+    return dev
+
+
 def main() -> None:
     df = pd.read_json(TEST_PATH, lines=True)  # test split only, never train
     unknown = set(df["label"]) - set(LABELS)
@@ -46,16 +65,23 @@ def main() -> None:
     rng = np.random.default_rng(SEED)
     per_label = quotas(rng)
 
+    per_label_dev = dev_quotas(per_label)
+
     parts = []
     for label, n in per_label.items():
         pool = df[df["label"] == label]
         if len(pool) < n:
             raise SystemExit(f"Only {len(pool)} '{label}' tickets in test split, need {n}")
-        parts.append(pool.sample(n=n, random_state=SEED))
+        drawn = pool.sample(n=n, random_state=SEED)
+        # Split within the label: shuffle, first k go to dev, the rest to test.
+        drawn = drawn.sample(frac=1, random_state=SEED)
+        k = per_label_dev[label]
+        drawn["split"] = ["dev"] * k + ["test"] * (n - k)
+        parts.append(drawn)
 
     gold = pd.concat(parts).sample(frac=1, random_state=SEED).reset_index(drop=True)
     gold["ticket_id"] = [f"G{i:03d}" for i in range(1, len(gold) + 1)]
-    gold["split"] = ["test" if i < N_TEST else "dev" for i in range(len(gold))]
+    assert (gold["split"] == "dev").sum() == N_DEV
 
     to_label = gold[["ticket_id", "split", "text"]].copy()
     for col in LABEL_COLUMNS:
@@ -68,8 +94,9 @@ def main() -> None:
     print(gold["label"].value_counts().reindex(LABELS).to_string(), "\n")
     print("Per split:")
     print(gold["split"].value_counts().reindex(["test", "dev"]).to_string(), "\n")
-    print("Label x split:")
-    print(pd.crosstab(gold["label"], gold["split"])[["test", "dev"]].to_string())
+    print("Per label, test/dev:")
+    table = pd.crosstab(gold["label"], gold["split"], margins=True, margins_name="total")
+    print(table[["test", "dev", "total"]].to_string())
 
 
 if __name__ == "__main__":
